@@ -1,0 +1,27 @@
+/// Whisper 80-mel Slaney spectrogram constants, error type, and PCM16 decoder.
+namespace mel
+
+pub const SMART_TURN_SAMPLE_RATE: u64 = 16000
+priv const SMART_TURN_SECONDS: u64 = 8
+pub const SMART_TURN_SAMPLES: u64 = SMART_TURN_SAMPLE_RATE * SMART_TURN_SECONDS
+pub const SMART_TURN_NFFT: u64 = 400
+pub const SMART_TURN_HOP: u64 = 160
+pub const SMART_TURN_BINS: u64 = 201
+pub const SMART_TURN_MELS: u64 = 80
+pub const SMART_TURN_FRAMES: u64 = 800
+pub const SMART_TURN_PAD: u64 = 200
+pub const SMART_TURN_MEL_LEN: u64 = 64000
+
+/// Errors returned by Whisper mel spectrogram extraction.
+@derive(std.Eq, std.Show)
+pub enum MelError {
+    InvalidInput { message: str }
+}
+
+/// Decodes a little-endian signed 16-bit PCM sample at `byte_offset`.
+pub fn read_i16_le(pcm: [u8], byte_offset: u64) -> i16 {
+    let lo: u16 = pcm[byte_offset].to_u16()
+    let hi: u16 = pcm[byte_offset + 1].to_u16()
+    let raw: u16 = lo | (hi << 8)
+    raw.to_i16()
+}

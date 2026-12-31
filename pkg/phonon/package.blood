@@ -1,0 +1,10 @@
+/// Pure-Blood Gradium Phonon 31M EN streaming neural TTS engine backed by `blood-onnx`.
+Package {
+    name: "phonon"
+    version: "0.1.0"
+    caps: [.Fs, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Random, .Scheduler]
+    deps: [
+        Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.5.0", path: "pkg/onnx" }, caps: [.Scheduler] }
+    ]
+}

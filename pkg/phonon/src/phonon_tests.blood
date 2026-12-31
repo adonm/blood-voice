@@ -1,0 +1,183 @@
+namespace phonon
+
+priv fn read_pcm16_le(pcm: [u8], byte_offset: u64) -> i16 {
+    let lo: u16 = pcm[byte_offset].to_u16()
+    let hi: u16 = pcm[byte_offset + 1].to_u16()
+    let raw: u16 = lo | (hi << 8)
+    raw.to_i16()
+}
+
+test "voice catalog contains 16 curated Phonon voices and lookup matches" {
+    assert PHONON_TTS_RATE == 24000u32
+    let catalog = voice_catalog()
+    assert catalog.len() == 16
+    let expected_ids: Vec<str> = [
+        "edwin",
+        "maeve",
+        "bryony",
+        "tilly",
+        "imogen",
+        "pippa",
+        "toby",
+        "hugh",
+        "reuben",
+        "juniper",
+        "sterling",
+        "zoey",
+        "marlowe",
+        "hadley",
+        "miles",
+        "everly",
+    ]
+    for i in 0..expected_ids.len() {
+        let v = catalog[i]
+        assert v.id == expected_ids[i]
+        assert !v.name.is_empty()
+        assert v.lang == "en"
+        let found = voice_by_id(v.id)
+        assert found is .Some(f) && f == v
+    }
+    assert voice_by_id("unknown-voice") is .None
+}
+
+test "phonon_normalize_text and voice IDs match reference" {
+    assert phonon_normalize_text("  Hello,   world  ") == "Hello, world."
+    assert phonon_normalize_text("What’s the time?") == "What's the time?"
+    assert phonon_normalize_text("A — B… (yes); [stage]") == "A B. , yes, , stage."
+    assert phonon_normalize_text("   ") == ""
+    assert phonon_gradium_voice_id("edwin") == "zUCxzrOrugTSis03"
+    assert phonon_gradium_voice_id("Sterling") == "6MFfc37kq0sBjBjy"
+    assert phonon_gradium_voice_id("custom-id") == "custom-id"
+}
+
+test "PhononTokenizer parses tokenizer.json and encodes with Viterbi unigram" {
+    // Metaspace U+2581 ("▁")
+    let json_text = r#"{"model":{"unk_id":0,"vocab":[["<unk>",0.0],["▁Hello",-1.0],["▁world",-1.2],[".",-0.5],["▁H",-4.0],["ello",-4.0]]}}"#
+    let raw = std.bytes.of_str(json_text)
+    let tok = PhononTokenizer.from_json(raw.view_of())?
+    let ids = tok.encode("Hello world")
+    assert ids.len() == 3u64
+    assert ids[0] == 1i64
+    assert ids[1] == 2i64
+    assert ids[2] == 3i64
+    assert tok.encode("   ").is_empty()
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/models")?
+        std.sys.Fs.write("/models/tokenizer.json", raw)?
+        let tok2 = PhononTokenizer.load("/models/tokenizer.json")?
+        assert tok2.encode("Hello world.") == ids
+        let missing = try PhononTokenizer.load("/models/missing.json")
+        assert missing is .Err(PhononError.MissingModel { .. })
+    }
+}
+
+test "load_phonon_voice_safetensors decodes and transposes [1, 512, frames] -> [1, frames, 512]" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/voices")?
+        let frames: u64 = 2u64
+        let n_floats: u64 = 512u64 * frames
+        let data_bytes: u64 = n_floats * 4u64
+        let hdr_str = r#"{"speaker_wavs":{"dtype":"F32","shape":[1,512,2],"data_offsets":[0,4096]}}"#
+        let hdr = std.bytes.of_str(hdr_str)
+        let buf = std.bytes.Bytes.with_capacity(8u64 + hdr.len() + data_bytes)
+        buf.push_u64_le(hdr.len())
+        buf.push_bytes(hdr.view_of())
+        // Layout on disk is [1, C=512, T=2]: value at (c, t) = (c * 10 + t) as f32.
+        for c in 0u64..512u64 {
+            for t in 0u64..frames {
+                let v: f32 = (c * 10u64 + t).to_f32()
+                buf.push_u32_le(std.f32.to_bits(v))
+            }
+        }
+        std.sys.Fs.write("/voices/test.safetensors", std.bytes.Bytes.into_vec(move buf))?
+
+        let tensor = load_phonon_voice_safetensors("/voices/test.safetensors")?
+        assert tensor.shape == [1u64, 2u64, 512u64]
+        assert tensor.f32s.len() == 1024u64
+        // Output is transposed to [1, T=2, C=512]: index (t * 512 + c).
+        assert tensor.f32s[0u64] == 0.0f32       // t=0, c=0
+        assert tensor.f32s[1u64] == 10.0f32      // t=0, c=1
+        assert tensor.f32s[512u64] == 1.0f32     // t=1, c=0
+        assert tensor.f32s[513u64] == 11.0f32    // t=1, c=1
+        assert tensor.f32s[1023u64] == 5111.0f32 // t=1, c=511
+
+        // Truncated and missing files fail cleanly
+        std.sys.Fs.write("/voices/trunc.safetensors", [1u8, 2u8, 3u8])?
+        assert (try load_phonon_voice_safetensors("/voices/trunc.safetensors")) is .Err(PhononError.InvalidInput { .. })
+        assert (try load_phonon_voice_safetensors("/voices/missing.safetensors")) is .Err(PhononError.MissingModel { .. })
+    }
+}
+
+test "Resampler24To16 passes 1 kHz with unity gain and rejects 10 kHz aliasing by > 40 dB" {
+    // 1. Passband: 1 kHz sine at 24 kHz streamed in two blocks -> ~0.5 RMS preserved at 16 kHz.
+    let rs_pass = Resampler24To16.new()
+    let in_1k: Vec<f32> = Vec.with_capacity(2400u64)
+    for i in 0u64..2400u64 {
+        let t = i.to_f64() / 24000.0
+        in_1k.push((0.5 * std.f64.sin(2.0 * std.f64.PI * 1000.0 * t)).to_f32())
+    }
+    let p1 = rs_pass.push_f32_24k(in_1k.view_of()[0u64..1200u64])
+    let p2 = rs_pass.push_f32_24k(in_1k.view_of()[1200u64..2400u64])
+    let pass_all: Vec<u8> = []
+    for b in p1 { pass_all.push(b) }
+    for b in p2 { pass_all.push(b) }
+    let pass_n = pass_all.len() / 2u64
+    assert pass_n >= 1550u64 && pass_n <= 1620u64
+    let pass_sq: f64 = 0.0
+    for i in 200u64..(pass_n - 200u64) {
+        let s = read_pcm16_le(pass_all.view_of(), i * 2u64).to_f64() / 32767.0
+        pass_sq += s * s
+    }
+    let pass_rms = std.f64.sqrt(pass_sq / (pass_n - 400u64).to_f64())
+    // Theoretical RMS of 0.5-amplitude sine is 0.35355
+    assert pass_rms > 0.33 && pass_rms < 0.37
+
+    // 2. Stopband: 10 kHz sine (above 8 kHz 16k Nyquist) must be attenuated by > 40 dB (< 1% RMS).
+    let rs_stop = Resampler24To16.new()
+    let in_10k: Vec<f32> = Vec.with_capacity(2400u64)
+    for i in 0u64..2400u64 {
+        let t = i.to_f64() / 24000.0
+        in_10k.push((0.5 * std.f64.sin(2.0 * std.f64.PI * 10000.0 * t)).to_f32())
+    }
+    let stop_pcm = rs_stop.push_f32_24k(in_10k.view_of())
+    let stop_n = stop_pcm.len() / 2u64
+    let stop_sq: f64 = 0.0
+    for i in 200u64..(stop_n - 200u64) {
+        let s = read_pcm16_le(stop_pcm.view_of(), i * 2u64).to_f64() / 32767.0
+        stop_sq += s * s
+    }
+    let stop_rms = std.f64.sqrt(stop_sq / (stop_n - 400u64).to_f64())
+    assert stop_rms < pass_rms * 0.01
+}
+
+@tag("slow")
+test "PhononEngine error handling and optional streaming synthesis" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, onnx.NoGpuAccel } {
+        let missing_phonon: bool = match (try PhononEngine.open("/nonexistent/phonon-models")) {
+            .Ok(e) => { PhononEngine.close(move e); false }
+            .Err(PhononError.MissingModel { .. }) => true
+            .Err(_) => false
+        }
+        assert missing_phonon
+
+        if std.sys.Env.var("BLOOD_VOICE_MODELS_DIR") is .Some(models_dir) {
+            let has_phonon = (std.sys.Fs.exists(std.path.join(models_dir, PHONON_FLOW_LM_MODEL)) ?? false)
+                && (std.sys.Fs.exists(std.path.join(models_dir, PHONON_MIMI_DECODER_MODEL)) ?? false)
+                && (std.sys.Fs.exists(std.path.join(models_dir, PHONON_TOKENIZER_MODEL)) ?? false)
+
+            if has_phonon {
+                let engine = PhononEngine.open(models_dir)?
+                defer PhononEngine.close(move engine)
+                engine.warm_voice("edwin")?
+
+                let chunk_count: u64 = 0u64
+                let total_bytes = engine.stream_pcm16("Hello from pure Blood!", "edwin", true) { _ch =>
+                    chunk_count += 1u64
+                    true
+                }?
+                assert total_bytes > 16000u64 && chunk_count >= 2u64
+            }
+        }
+    }
+}

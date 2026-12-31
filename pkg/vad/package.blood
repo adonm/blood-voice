@@ -1,0 +1,11 @@
+/// Pure-Blood Silero VAD v6.3 and Smart Turn v3.2 semantic end-of-turn engines backed by `blood-onnx`.
+Package {
+    name: "vad"
+    version: "0.1.0"
+    caps: [.Fs, .Scheduler]
+    test_caps: [.Env, .Fs, .Scheduler]
+    deps: [
+        Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.5.0", path: "pkg/onnx" }, caps: [.Scheduler] }
+        Dep { name: "mel", caps: [.Scheduler] }
+    ]
+}

@@ -1,0 +1,10 @@
+/// Pure-Blood Whisper 80-mel Slaney log-spectrogram feature extractor.
+Package {
+    name: "mel"
+    version: "0.1.0"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.5.0", path: "pkg/onnx" }, caps: [.Scheduler] }
+        Dep { name: "pool", source: .Blood, caps: [] }
+    ]
+}

@@ -1,0 +1,45 @@
+# Settings for bandage (dead code, architecture, duplication, complexity).
+public_packages = ["audio_dsp", "mel", "vad", "phonon"]
+
+[rules]
+unused-file = "error"
+unused-export = "error"
+unused-function = "error"
+unused-type = "error"
+unused-const = "error"
+unused-variant = "error"
+unused-field = "error"
+unused-dependency = "error"
+unlisted-dependency = "error"
+package-cycle = "error"
+boundary-violation = "error"
+duplicate-function = "error"
+code-duplication = "error"
+stale-suppression = "error"
+missing-suppression-reason = "error"
+test-only-definition = "error"
+new-access = "warn"
+untested-change = "warn"
+
+[duplication]
+threshold = 1.5
+
+[[boundary]]
+from = "audio_dsp"
+allow = ["std", "audio", "pool"]
+reason = "audio_dsp is a zero-cap pure-Blood DSP, synth, speech, and PCM frame pool package"
+
+[[boundary]]
+from = "mel"
+allow = ["std", "onnx", "pool"]
+reason = "mel depends only on onnx (for TensorScratchPool/ScratchLease) and std/pool"
+
+[[boundary]]
+from = "vad"
+allow = ["std", "onnx", "mel", "pool"]
+reason = "vad depends only on onnx and mel (independent of phonon)"
+
+[[boundary]]
+from = "phonon"
+allow = ["std", "onnx"]
+reason = "phonon is independent of mel and vad so TTS-only consumers do not pull VAD/mel"

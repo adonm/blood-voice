@@ -1,0 +1,78 @@
+/// Curated Gradium Phonon 31M EN voice metadata and Gradium voice ID mapping.
+namespace phonon
+
+/// Metadata describing a local Gradium Phonon TTS voice.
+@derive(std.Eq, std.Show)
+pub struct Voice {
+    pub id: str
+    pub name: str
+    pub lang: str
+}
+
+/// Returns the curated catalog of Gradium Phonon voices (British `en-gb` first, then `en-us`).
+pub fn voice_catalog() -> Vec<Voice> {
+    [
+        Voice { id: "edwin", name: "Edwin", lang: "en" },
+        Voice { id: "maeve", name: "Maeve", lang: "en" },
+        Voice { id: "bryony", name: "Bryony", lang: "en" },
+        Voice { id: "tilly", name: "Tilly", lang: "en" },
+        Voice { id: "imogen", name: "Imogen", lang: "en" },
+        Voice { id: "pippa", name: "Pippa", lang: "en" },
+        Voice { id: "toby", name: "Toby", lang: "en" },
+        Voice { id: "hugh", name: "Hugh", lang: "en" },
+        Voice { id: "reuben", name: "Reuben", lang: "en" },
+        Voice { id: "juniper", name: "Juniper", lang: "en" },
+        Voice { id: "sterling", name: "Sterling", lang: "en" },
+        Voice { id: "zoey", name: "Zoey", lang: "en" },
+        Voice { id: "marlowe", name: "Marlowe", lang: "en" },
+        Voice { id: "hadley", name: "Hadley", lang: "en" },
+        Voice { id: "miles", name: "Miles", lang: "en" },
+        Voice { id: "everly", name: "Everly", lang: "en" },
+    ]
+}
+
+/// Looks up a voice entry by ID, returning `.None` when unknown.
+pub fn voice_by_id(id: str) -> Option<Voice> {
+    match id {
+        "edwin" => .Some(Voice { id: "edwin", name: "Edwin", lang: "en" }),
+        "maeve" => .Some(Voice { id: "maeve", name: "Maeve", lang: "en" }),
+        "bryony" => .Some(Voice { id: "bryony", name: "Bryony", lang: "en" }),
+        "tilly" => .Some(Voice { id: "tilly", name: "Tilly", lang: "en" }),
+        "imogen" => .Some(Voice { id: "imogen", name: "Imogen", lang: "en" }),
+        "pippa" => .Some(Voice { id: "pippa", name: "Pippa", lang: "en" }),
+        "toby" => .Some(Voice { id: "toby", name: "Toby", lang: "en" }),
+        "hugh" => .Some(Voice { id: "hugh", name: "Hugh", lang: "en" }),
+        "reuben" => .Some(Voice { id: "reuben", name: "Reuben", lang: "en" }),
+        "juniper" => .Some(Voice { id: "juniper", name: "Juniper", lang: "en" }),
+        "sterling" => .Some(Voice { id: "sterling", name: "Sterling", lang: "en" }),
+        "zoey" => .Some(Voice { id: "zoey", name: "Zoey", lang: "en" }),
+        "marlowe" => .Some(Voice { id: "marlowe", name: "Marlowe", lang: "en" }),
+        "hadley" => .Some(Voice { id: "hadley", name: "Hadley", lang: "en" }),
+        "miles" => .Some(Voice { id: "miles", name: "Miles", lang: "en" }),
+        "everly" => .Some(Voice { id: "everly", name: "Everly", lang: "en" }),
+        _ => .None,
+    }
+}
+
+/// Maps a curated Gradium Phonon voice name (e.g. `"edwin"`) to its Gradium `phonon-voices` ID.
+pub fn phonon_gradium_voice_id(voice_name: str) -> str {
+    match std.text.ascii_lower_str(voice_name.trim()) {
+        "edwin" => "zUCxzrOrugTSis03",
+        "maeve" => "6PWnV0Nq4wu7RVBT",
+        "bryony" => "gfP44RlHwr2kEwk7",
+        "tilly" => "4rdlkbxRv4m3UQTW",
+        "imogen" => "gDT1nz7Ie36ZhL-C",
+        "pippa" => "uem82D50GRv2Dwma",
+        "toby" => "dME3IWyZBvmh1n1q",
+        "hugh" => "YyKcxPG7iIgS3jsK",
+        "reuben" => "CF0NgaMwHMMrHZn0",
+        "juniper" => "NIWIOv5vTi5eRMj8",
+        "sterling" => "6MFfc37kq0sBjBjy",
+        "zoey" => "NbpkqMVS3CJeq2j8",
+        "marlowe" => "Bla6SbVMczYnOhfK",
+        "hadley" => "bXwrkHhURL1VFJdG",
+        "miles" => "d9XCyhjo4JhkHF1d",
+        "everly" => "vjFyp2BcCyTlUmYb",
+        other => other,
+    }
+}

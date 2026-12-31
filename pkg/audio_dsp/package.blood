@@ -1,0 +1,10 @@
+/// Pure-Blood PCM16 audio DSP, synthesis, speech sanitization/chunking, and bounded PCM frame pooling.
+Package {
+    name: "audio_dsp"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "audio", source: .Blood, caps: [] }
+        Dep { name: "pool", source: .Blood, caps: [] }
+    ]
+}

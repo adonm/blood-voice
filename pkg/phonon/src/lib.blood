@@ -1,0 +1,112 @@
+/// Gradium Phonon 31M EN model constants, error type, and ONNX/SHA-256 loading helpers.
+namespace phonon
+
+pub const PHONON_FLOW_LM_MODEL: str = "phonon-31m-en-flow_lm.onnx"
+pub const PHONON_FLOW_LM_SHA256: str = "239cb0b4ead008e6d974b3d86160852e028b1a7869cfa6c8fb6c300a42ea06b5"
+
+pub const PHONON_MIMI_DECODER_MODEL: str = "phonon-31m-en-mimi_decoder.onnx"
+pub const PHONON_MIMI_DECODER_SHA256: str = "768ce9fea949fc3e5d9d27ec11baae6776d208091b3fe6d8961e210e83512abf"
+
+pub const PHONON_TOKENIZER_MODEL: str = "phonon-31m-en-tokenizer.json"
+pub const PHONON_TOKENIZER_SHA256: str = "28161547feed30fa70e9ce6da0b791835db9c9720683d87f17e0327f01687cc5"
+
+pub const PHONON_VOICES_SUBDIR: str = "phonon-voices"
+
+/// Gradium Phonon TTS native output sample rate in Hz.
+pub const PHONON_TTS_RATE: u32 = 24000
+
+/// Errors returned by Phonon TTS model loading, tokenization, voice loading, and synthesis.
+@derive(std.Eq, std.Show)
+pub enum PhononError {
+    // bandage-ignore-next-line code-duplication -- phonon is intentionally independent of vad so TTS-only consumers do not pull mel/vad
+    MissingModel { path: str, message: str }
+    HashMismatch { path: str, expected: str, actual: str }
+    IoFailed { path: str, message: str }
+    InvalidInput { message: str }
+    SessionFailed { message: str }
+    InferenceFailed { message: str }
+}
+
+priv fn map_onnx_error(move err: onnx.Error) -> PhononError {
+    match move err {
+        onnx.Error.DecodeFailed { message }
+        | onnx.Error.CompileFailed { message } => PhononError.SessionFailed { message }
+        onnx.Error.InvalidInput { message } => PhononError.InvalidInput { message }
+        onnx.Error.InferenceFailed { message } => PhononError.InferenceFailed { message }
+    }
+}
+
+priv fn verify_file_sha256(path: str, expected_hex: str) -> () needs { std.sys.Fs } fails { PhononError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            fail PhononError.MissingModel {
+                path: path.clone(),
+                message: "cannot read Phonon model file",
+            }
+        }
+        std.sys.IoError { kind, .. } => {
+            fail PhononError.IoFailed {
+                path: path.clone(),
+                message: kind.message(),
+            }
+        }
+    }
+    // bandage-ignore-next-line code-duplication -- phonon is intentionally independent of vad so TTS-only consumers do not pull mel/vad
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    let hasher: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let done: bool = false
+    while !done {
+        buf.clear()
+        let n: u64 = try {
+            std.sys.Fs.read_some(fd, mut buf)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                fail PhononError.IoFailed {
+                    path: path.clone(),
+                    message: kind.message(),
+                }
+            }
+        }
+        if n == 0 {
+            done = true
+        } else {
+            hasher.update(buf.view_of())
+        }
+    }
+
+    let digest: [u8; 32] = hasher.finish()
+    let actual: str = std.enc.hex_32(digest)
+    let expected: str = std.text.ascii_lower_str(expected_hex)
+    if actual != expected {
+        fail PhononError.HashMismatch {
+            path: path.clone(),
+            expected,
+            actual,
+        }
+    }
+}
+
+priv fn load_compiled_onnx(model_path: str) -> onnx.CompiledGraph needs { std.sys.Fs } fails { PhononError } {
+    let raw = try {
+        std.sys.Fs.read(model_path)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            fail PhononError.MissingModel {
+                path: model_path.clone(),
+                message: "cannot read Phonon ONNX model file",
+            }
+        }
+        std.sys.IoError { kind, .. } => {
+            fail PhononError.IoFailed { path: model_path.clone(), message: kind.message() }
+        }
+    }
+    try {
+        onnx.compile_model_bytes(raw.view_of(), true)?
+    } catch {
+        e => fail map_onnx_error(e)
+    }
+}
