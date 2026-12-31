@@ -20,6 +20,10 @@ deps: [
     Dep { name: "vad", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.1.0", path: "pkg/vad" }, caps: [.Fs, .Scheduler] }
     Dep { name: "phonon", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.1.0", path: "pkg/phonon" }, caps: [.Fs, .Random, .Scheduler] }
 ]
+// When using mel, vad, or phonon, grant transitive Scheduler access to blood-onnx in your root manifest:
+grants: [
+    Grant { via: ["mel", "onnx"], source: .Git { url: "https://github.com/adonm/blood-onnx.git", path: "pkg/onnx" }, caps: [.Scheduler] }
+]
 ```
 
 ## License
