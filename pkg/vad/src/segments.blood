@@ -1,0 +1,279 @@
+/// Official Silero VAD v6.3 speech-segment post-processing (`get_speech_timestamps_from_probs`)
+/// and zero-allocation streaming event iterator (`VADIterator`) at 16 kHz / 512-sample frames.
+///
+/// Ported from Silero VAD `utils_vad.py` / `Heman10x-NGU/silero.blood` (MIT).
+namespace vad
+
+/// Options matching official Silero `get_speech_timestamps` defaults (16 kHz).
+@derive(std.Eq, std.Show)
+pub struct SegmentOptions {
+    /// Speech starts at a probability at or above this threshold.
+    pub threshold: f64 = 0.5
+    /// Speech ends below this threshold; `.None` defaults to `max(threshold - 0.15, 0.01)`.
+    pub neg_threshold: Option<f64> = .None
+    pub min_speech_ms: u64 = 250u64
+    /// Maximum segment length in seconds before splitting (`std.f64.INFINITY` disables splitting).
+    pub max_speech_s: f64 = std.f64.INFINITY
+    pub min_silence_ms: u64 = 100u64
+    pub speech_pad_ms: u64 = 30u64
+    pub min_silence_at_max_speech_ms: u64 = 98u64
+    pub use_max_poss_sil_at_max_speech: bool = true
+}
+
+/// A detected speech segment in 16 kHz sample indices: `[start, end)`.
+@derive(Copy, std.Eq, std.Show)
+pub struct SpeechSegment {
+    pub start: u64
+    pub end: u64
+}
+
+priv fn ms_to_samples(ms: u64) -> f64 { 16000.0f64 * ms.to_f64() / 1000.0f64 }
+
+priv fn resolve_neg_threshold(o: SegmentOptions) -> f64 {
+    if o.neg_threshold is .Some(t) { return t }
+    std.f64.max(o.threshold - 0.15f64, 0.01f64)
+}
+
+/// Floor division by 2 matching Python's `// 2`.
+priv fn half_floor_i64(x: i64) -> i64 {
+    if x >= 0i64 { x / 2i64 } else { -((-x + 1i64) / 2i64) }
+}
+
+priv struct SegState {
+    triggered: bool = false
+    has_cur: bool = false
+    cur_start: i64 = 0i64
+    temp_end: i64 = 0i64
+    prev_end: i64 = 0i64
+    next_start: i64 = 0i64
+    starts: Vec<i64> = []
+    ends: Vec<i64> = []
+    pe_end: Vec<i64> = []
+    pe_dur: Vec<i64> = []
+}
+
+priv fn SegState.clear_pending(mut st: SegState) {
+    st.prev_end = 0i64
+    st.next_start = 0i64
+    st.temp_end = 0i64
+    st.pe_end.clear()
+    st.pe_dur.clear()
+}
+
+priv fn SegState.split_at_max(mut st: SegState, cur: i64, p: f64, neg: f64, use_max: bool) -> bool {
+    if use_max && !st.pe_end.is_empty() {
+        let best: u64 = 0u64
+        for k in 1u64..st.pe_dur.len() {
+            if st.pe_dur[k] > st.pe_dur[best] { best = k }
+        }
+        st.prev_end = st.pe_end[best]
+        let dur = st.pe_dur[best]
+        st.starts.push(st.cur_start)
+        st.ends.push(st.prev_end)
+        st.has_cur = false
+        st.next_start = st.prev_end + dur
+        if st.next_start < st.prev_end + cur {
+            st.has_cur = true
+            st.cur_start = st.next_start
+        } else {
+            st.triggered = false
+        }
+        st.clear_pending()
+        return false
+    }
+    if st.prev_end != 0i64 {
+        st.starts.push(st.cur_start)
+        st.ends.push(st.prev_end)
+        st.has_cur = false
+        if st.next_start < st.prev_end {
+            st.triggered = false
+        } else {
+            st.has_cur = true
+            st.cur_start = st.next_start
+        }
+        st.clear_pending()
+        return false
+    }
+    st.starts.push(st.cur_start)
+    st.ends.push(cur)
+    st.has_cur = false
+    if st.temp_end != 0i64 || p < neg {
+        st.triggered = false
+    } else {
+        st.has_cur = true
+        st.cur_start = cur
+    }
+    st.clear_pending()
+    true
+}
+
+priv fn apply_segment_padding(mut starts: Vec<i64>, mut ends: Vec<i64>, audio_len: i64, pad: f64) -> Vec<SpeechSegment> {
+    let n = starts.len()
+    for i in 0u64..n {
+        if i == 0u64 {
+            starts[0] = std.f64.max(0.0f64, starts[0].to_f64() - pad).to_i64()
+        }
+        if i + 1u64 < n {
+            let gap = starts[i + 1u64] - ends[i]
+            if gap.to_f64() < 2.0f64 * pad {
+                let half = half_floor_i64(gap)
+                ends[i] += half
+                starts[i + 1u64] = std.num.max(0i64, starts[i + 1u64] - half)
+            } else {
+                ends[i] = std.f64.min(audio_len.to_f64(), ends[i].to_f64() + pad).to_i64()
+                starts[i + 1u64] = std.f64.max(0.0f64, starts[i + 1u64].to_f64() - pad).to_i64()
+            }
+        } else {
+            ends[i] = std.f64.min(audio_len.to_f64(), ends[i].to_f64() + pad).to_i64()
+        }
+    }
+    let out: Vec<SpeechSegment> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(SpeechSegment { start: starts[i].to_u64(), end: ends[i].to_u64() })
+    }
+    out
+}
+
+@derive(Copy)
+priv struct SegLimits {
+    threshold: f64
+    neg: f64
+    min_speech: f64
+    max_speech: f64
+    min_silence: f64
+    min_sil_at_max: f64
+    use_max: bool
+}
+
+priv fn SegState.on_speech_resume(mut st: SegState, cur: i64, min_sil_at_max: f64) {
+    let sil = cur - st.temp_end
+    if sil.to_f64() > min_sil_at_max {
+        st.pe_end.push(st.temp_end)
+        st.pe_dur.push(sil)
+    }
+    st.temp_end = 0i64
+    if st.next_start < st.prev_end { st.next_start = cur }
+}
+
+priv fn SegState.on_silence_frame(mut st: SegState, cur: i64, lim: SegLimits) {
+    if st.temp_end == 0i64 { st.temp_end = cur }
+    let sil_now = cur - st.temp_end
+    if !lim.use_max && sil_now.to_f64() > lim.min_sil_at_max {
+        st.prev_end = st.temp_end
+    }
+    if sil_now.to_f64() < lim.min_silence { return }
+    if (st.temp_end - st.cur_start).to_f64() > lim.min_speech {
+        st.starts.push(st.cur_start)
+        st.ends.push(st.temp_end)
+    }
+    st.has_cur = false
+    st.triggered = false
+    st.clear_pending()
+}
+
+priv fn SegState.step_frame(mut st: SegState, cur: i64, p: f64, lim: SegLimits) {
+    if p >= lim.threshold && st.temp_end != 0i64 {
+        st.on_speech_resume(cur, lim.min_sil_at_max)
+    }
+    if p >= lim.threshold && !st.triggered {
+        st.triggered = true
+        st.has_cur = true
+        st.cur_start = cur
+        return
+    }
+    if st.triggered && (cur - st.cur_start).to_f64() > lim.max_speech {
+        if st.split_at_max(cur, p, lim.neg, lim.use_max) { return }
+    }
+    if p < lim.neg && st.triggered {
+        st.on_silence_frame(cur, lim)
+    }
+}
+
+/// Converts per-frame speech probabilities (one per 512 samples) into padded speech segments
+/// over `total_samples` samples of 16 kHz audio, matching official `get_speech_timestamps`.
+pub fn speech_segments(probs: [f32], total_samples: u64, o: SegmentOptions) -> Vec<SpeechSegment> {
+    let audio_len = total_samples.to_i64()
+    let pad = ms_to_samples(o.speech_pad_ms)
+    let lim = SegLimits {
+        threshold: o.threshold,
+        neg: resolve_neg_threshold(o),
+        min_speech: ms_to_samples(o.min_speech_ms),
+        max_speech: 16000.0f64 * o.max_speech_s - 512.0f64 - 2.0f64 * pad,
+        min_silence: ms_to_samples(o.min_silence_ms),
+        min_sil_at_max: ms_to_samples(o.min_silence_at_max_speech_ms),
+        use_max: o.use_max_poss_sil_at_max_speech,
+    }
+
+    let st = SegState {}
+    for i in 0u64..probs.len() {
+        st.step_frame(512i64 * i.to_i64(), probs[i].to_f64(), lim)
+    }
+    if st.has_cur && (audio_len - st.cur_start).to_f64() > lim.min_speech {
+        st.starts.push(st.cur_start)
+        st.ends.push(audio_len)
+    }
+    apply_segment_padding(mut st.starts, mut st.ends, audio_len, pad)
+}
+/// Streaming VAD boundary event in 16 kHz sample indices.
+@derive(Copy, std.Eq, std.Show)
+pub enum VadEvent {
+    Start(u64)
+    End(u64)
+}
+
+/// Streaming `VADIterator` emitting `VadEvent.Start` / `VadEvent.End` with zero heap allocations.
+@derive(Copy)
+pub struct VadEvents {
+    priv threshold: f64
+    priv neg: f64
+    priv min_silence: f64
+    priv pad: f64
+    priv triggered: bool
+    priv temp_end: i64
+    priv current_sample: i64
+    priv last_speech_end: f64
+}
+
+/// Creates a streaming event tracker using `threshold`, `neg_threshold`, `min_silence_ms`, and `speech_pad_ms`.
+pub fn VadEvents.new(o: SegmentOptions) -> VadEvents {
+    VadEvents {
+        threshold: o.threshold,
+        neg: resolve_neg_threshold(o),
+        min_silence: ms_to_samples(o.min_silence_ms),
+        pad: ms_to_samples(o.speech_pad_ms),
+        triggered: false,
+        temp_end: 0i64,
+        current_sample: 0i64,
+        last_speech_end: 0.0f64,
+    }
+}
+
+/// Resets streaming event state back to sample 0.
+pub fn VadEvents.reset(mut e: VadEvents) {
+    e.triggered = false
+    e.temp_end = 0i64
+    e.current_sample = 0i64
+    e.last_speech_end = 0.0f64
+}
+
+/// Advances the iterator by one 512-sample frame probability and returns any boundary event.
+pub fn VadEvents.push(mut e: VadEvents, p: f32) -> Option<VadEvent> {
+    let prob = p.to_f64()
+    e.current_sample += 512i64
+    if prob >= e.threshold && e.temp_end != 0i64 { e.temp_end = 0i64 }
+    if prob >= e.threshold && !e.triggered {
+        e.triggered = true
+        let start = std.f64.max(e.last_speech_end, e.current_sample.to_f64() - e.pad - 512.0f64)
+        return .Some(.Start(std.num.max(0i64, start.to_i64()).to_u64()))
+    }
+    if prob < e.neg && e.triggered {
+        if e.temp_end == 0i64 { e.temp_end = e.current_sample }
+        if (e.current_sample - e.temp_end).to_f64() < e.min_silence { return .None }
+        let end = e.temp_end.to_f64() + e.pad - 512.0f64
+        e.temp_end = 0i64
+        e.triggered = false
+        e.last_speech_end = end
+        return .Some(.End(std.num.max(0i64, end.to_i64()).to_u64()))
+    }
+    .None
+}

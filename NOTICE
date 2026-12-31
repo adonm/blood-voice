@@ -1,0 +1,13 @@
+blood-voice
+Copyright (c) 2026 Adon Metcalfe
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party attributions:
+
+- `pkg/vad/src/silero_stft.blood` and `pkg/vad/src/silero_kernels.blood` adapt the
+  4-lane SIMD Stockham radix-4 STFT, dead zero-pad convolution tap pruning, SIMD panel
+  layout, and branchless SIMD activation kernels from `Heman10x-NGU/silero.blood`
+  (https://github.com/Heman10x-NGU/silero.blood), used under the MIT License.
+- `pkg/vad/src/segments.blood` ports `get_speech_timestamps_from_probs` and `VADIterator`
+  from Silero VAD `utils_vad.py` (https://github.com/snakers4/silero-vad) via
+  `Heman10x-NGU/silero.blood`, used under the MIT License.

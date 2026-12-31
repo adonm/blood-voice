@@ -1,0 +1,583 @@
+/// Direct SIMD Silero VAD v6.3 / v5.1.2 (16 kHz) weight packer and zero-allocation kernels.
+///
+/// Decodes weights directly from the official `silero_vad.onnx` protobuf once at load time,
+/// discards the 66,048-float STFT basis and 20,480 dead zero-pad convolution taps (28% of
+/// ONNX weights), packs the remaining 223,105 live FP32 weights into SIMD-aligned panels,
+/// and executes every 512-sample (32 ms) frame on stack arrays with zero heap allocations.
+///
+/// Kernel panel layout, zero-pad tap skipping, and branchless SIMD activations adapted from
+/// `Heman10x-NGU/silero.blood` (MIT).
+namespace vad
+
+/// Packed live FP32 weights for Silero VAD 16 kHz (223,105 live floats + 3 KB STFT tables).
+priv struct SileroWeights {
+    stft: StftTables
+    /// conv1: 8 panels of [129 in][3 taps][16 out] = 49,536 f32.
+    c1: Vec<f32>
+    /// conv2: 2 panels of [128 in][3 taps][32 out] = 24,576 f32.
+    c2: Vec<f32>
+    /// conv3: 1 panel of [64 in][2 live taps (1..3)][64 out] = 8,192 f32 (tap 0 dead).
+    c3: Vec<f32>
+    /// conv4: 2 panels of [64 in][1 live tap (1..2)][64 out] = 8,192 f32 (taps 0 & 2 dead).
+    c4: Vec<f32>
+    /// lstm: 8 panels of [128 in][2 matrices (w_ih, w_hh)][64 out] = 131,072 f32.
+    ls: Vec<f32>
+    b1: [f32; 128]
+    b2: [f32; 64]
+    b3: [f32; 64]
+    b4: [f32; 128]
+    /// Pre-summed `rnn.bias_ih + rnn.bias_hh`.
+    b_lstm: [f32; 512]
+    dw: [f32; 128]
+    db: f32
+}
+
+// ---- ONNX 16 kHz branch extraction & SIMD panel packing --------------------
+
+priv fn ends_with_either(name: str, dotted: str, underscored: str) -> bool {
+    std.text.ends_with(name, dotted) || std.text.ends_with(name, underscored)
+}
+
+priv fn want_tensor_slot(name: str) -> Option<(u64, u64)> {
+    if ends_with_either(name, "encoder.0.reparam_conv.weight", "encoder_0_reparam_conv_weight") { return .Some((0u64, 128u64 * 129u64 * 3u64)) }
+    if ends_with_either(name, "encoder.0.reparam_conv.bias", "encoder_0_reparam_conv_bias") { return .Some((1u64, 128u64)) }
+    if ends_with_either(name, "encoder.1.reparam_conv.weight", "encoder_1_reparam_conv_weight") { return .Some((2u64, 64u64 * 128u64 * 3u64)) }
+    if ends_with_either(name, "encoder.1.reparam_conv.bias", "encoder_1_reparam_conv_bias") { return .Some((3u64, 64u64)) }
+    if ends_with_either(name, "encoder.2.reparam_conv.weight", "encoder_2_reparam_conv_weight") { return .Some((4u64, 64u64 * 64u64 * 3u64)) }
+    if ends_with_either(name, "encoder.2.reparam_conv.bias", "encoder_2_reparam_conv_bias") { return .Some((5u64, 64u64)) }
+    if ends_with_either(name, "encoder.3.reparam_conv.weight", "encoder_3_reparam_conv_weight") { return .Some((6u64, 128u64 * 64u64 * 3u64)) }
+    if ends_with_either(name, "encoder.3.reparam_conv.bias", "encoder_3_reparam_conv_bias") { return .Some((7u64, 128u64)) }
+    if ends_with_either(name, "rnn.weight_ih", "rnn_weight_ih") { return .Some((8u64, 512u64 * 128u64)) }
+    if ends_with_either(name, "rnn.weight_hh", "rnn_weight_hh") { return .Some((9u64, 512u64 * 128u64)) }
+    if ends_with_either(name, "rnn.bias_ih", "rnn_bias_ih") { return .Some((10u64, 512u64)) }
+    if ends_with_either(name, "rnn.bias_hh", "rnn_bias_hh") { return .Some((11u64, 512u64)) }
+    if ends_with_either(name, "decoder.2.weight", "decoder_2_weight") { return .Some((12u64, 128u64)) }
+    if ends_with_either(name, "decoder.2.bias", "decoder_2_bias") { return .Some((13u64, 1u64)) }
+    .None
+}
+
+priv fn record_tensor_slot(
+    name: str,
+    tensor: onnx.Tensor,
+    mut slots: Vec<Vec<f32>>,
+    mut seen: Vec<bool>,
+    mut err_msg: Vec<str>,
+) {
+    if tensor.dtype != onnx.DTYPE_FLOAT || tensor.f32s.is_empty() {
+        return
+    }
+    let .Some((idx, expected_len)) = want_tensor_slot(name) else {
+        return
+    }
+    if seen[idx] {
+        if err_msg.is_empty() {
+            err_msg.push("silero ONNX: duplicate tensor matching ${name}")
+        }
+        return
+    }
+    if tensor.f32s.len() != expected_len {
+        if err_msg.is_empty() {
+            err_msg.push("silero ONNX: tensor ${name} has ${tensor.f32s.len()} floats, expected ${expected_len}")
+        }
+        return
+    }
+    let dst: Vec<f32> = Vec.with_capacity(expected_len)
+    for i in 0u64..expected_len {
+        dst.push(tensor.f32s[i])
+    }
+    slots[idx] = move dst
+    seen[idx] = true
+}
+
+priv fn extract_graph_slots(graph: onnx.Graph) -> Vec<Vec<f32>> fails { VadError } {
+    let slots: Vec<Vec<f32>> = Vec.with_capacity(14u64)
+    let seen: Vec<bool> = Vec.with_capacity(14u64)
+    for _ in 0u64..14u64 {
+        slots.push([])
+        seen.push(false)
+    }
+    let err_msg: Vec<str> = []
+
+    graph.initializers.for_each { name, tensor =>
+        record_tensor_slot(name, tensor, mut slots, mut seen, mut err_msg)
+    }
+    for node in graph.nodes {
+        if node.op_type == "Constant" && !node.outputs.is_empty() {
+            for attr in node.attrs {
+                if attr.name == "value" {
+                    if attr.t is .Some(t) {
+                        record_tensor_slot(node.outputs[0], t, mut slots, mut seen, mut err_msg)
+                    }
+                }
+            }
+        }
+    }
+
+    if !err_msg.is_empty() {
+        fail VadError.SessionFailed { message: err_msg[0].clone() }
+    }
+    for i in 0u64..14u64 {
+        if !seen[i] {
+            fail VadError.SessionFailed { message: "silero ONNX: missing required 16 kHz tensor slot ${i}" }
+        }
+    }
+    slots
+}
+
+priv fn extract_16k_slots(model: onnx.Model) -> Vec<Vec<f32>> fails { VadError } {
+    for node in model.graph.nodes {
+        if node.op_type == "If" {
+            for attr in node.attrs {
+                if attr.name == "then_branch" && !attr.graphs.is_empty() {
+                    return extract_graph_slots(attr.graphs[0])?
+                }
+            }
+        }
+    }
+    extract_graph_slots(model.graph)?
+}
+/// Packs `[out_ch, in_ch, total_taps]` (taps `tap_start..tap_end`) into
+/// `[out_ch / panel_rows][in_ch][live_taps][panel_rows]` (interleaved taps for conv1/conv2).
+priv fn pack_conv_interleaved(
+    src: [f32],
+    out_ch: u64,
+    in_ch: u64,
+    total_taps: u64,
+    panel_rows: u64,
+) -> Vec<f32> {
+    let n_panels = out_ch / panel_rows
+    let out: Vec<f32> = Vec.with_capacity(out_ch * in_ch * total_taps)
+    for p in 0u64..n_panels {
+        let row_base = p * panel_rows
+        for j in 0u64..in_ch {
+            for t in 0u64..total_taps {
+                for r in 0u64..panel_rows {
+                    let o = row_base + r
+                    out.push(src[(o * in_ch + j) * total_taps + t])
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Packs `[out_ch, in_ch, total_taps]` (taps `tap_start..tap_end`) into
+/// `[out_ch / panel_rows][live_taps][in_ch][panel_rows]` (contiguous 64-row panels for conv3/conv4).
+priv fn pack_conv_panels_seq(
+    src: [f32],
+    out_ch: u64,
+    in_ch: u64,
+    total_taps: u64,
+    tap_start: u64,
+    tap_end: u64,
+    panel_rows: u64,
+) -> Vec<f32> {
+    let n_panels = out_ch / panel_rows
+    let live_taps = tap_end - tap_start
+    let out: Vec<f32> = Vec.with_capacity(out_ch * in_ch * live_taps)
+    for p in 0u64..n_panels {
+        let row_base = p * panel_rows
+        for t in tap_start..tap_end {
+            for j in 0u64..in_ch {
+                for r in 0u64..panel_rows {
+                    let o = row_base + r
+                    out.push(src[(o * in_ch + j) * total_taps + t])
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Packs `w_ih [512, 128]` and `w_hh [512, 128]` into 8 panels of `[2][128 in][64 out]`.
+priv fn pack_lstm_panels(w_ih: [f32], w_hh: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(512u64 * 128u64 * 2u64)
+    for p in 0u64..8u64 {
+        let row_base = p * 64u64
+        for j in 0u64..128u64 {
+            for r in 0u64..64u64 {
+                out.push(w_ih[(row_base + r) * 128u64 + j])
+            }
+        }
+        for j in 0u64..128u64 {
+            for r in 0u64..64u64 {
+                out.push(w_hh[(row_base + r) * 128u64 + j])
+            }
+        }
+    }
+    out
+}
+priv fn copy_f32_64(src: [f32]) -> [f32; 64] {
+    let dst: [f32; 64] = [0.0f32; 64]
+    for i in 0u64..64u64 { dst[i] = src[i] }
+    dst
+}
+
+priv fn copy_f32_128(src: [f32]) -> [f32; 128] {
+    let dst: [f32; 128] = [0.0f32; 128]
+    for i in 0u64..128u64 { dst[i] = src[i] }
+    dst
+}
+
+/// Decodes a Silero VAD v6.3 / v5.1.2 ONNX protobuf and packs live 16 kHz weights into SIMD panels.
+priv fn decode_silero_weights(raw: [u8]) -> SileroWeights fails { VadError } {
+    let model = try {
+        onnx.decode_model(raw)?
+    } catch {
+        e => fail map_onnx_error(e)
+    }
+    let slots = extract_16k_slots(model)?
+
+    let b_lstm: [f32; 512] = [0.0f32; 512]
+    let bias_ih = slots[10].view_of()
+    let bias_hh = slots[11].view_of()
+    for i in 0u64..512u64 {
+        b_lstm[i] = bias_ih[i] + bias_hh[i]
+    }
+
+    SileroWeights {
+        stft: build_stft_tables(),
+        c1: pack_conv_interleaved(slots[0].view_of(), 128u64, 129u64, 3u64, 16u64),
+        c2: pack_conv_interleaved(slots[2].view_of(), 64u64, 128u64, 3u64, 32u64),
+        c3: pack_conv_panels_seq(slots[4].view_of(), 64u64, 64u64, 3u64, 1u64, 3u64, 64u64),
+        c4: pack_conv_panels_seq(slots[6].view_of(), 128u64, 64u64, 3u64, 1u64, 2u64, 64u64),
+        ls: pack_lstm_panels(slots[8].view_of(), slots[9].view_of()),
+        b1: copy_f32_128(slots[1].view_of()),
+        b2: copy_f32_64(slots[3].view_of()),
+        b3: copy_f32_64(slots[5].view_of()),
+        b4: copy_f32_128(slots[7].view_of()),
+        b_lstm,
+        dw: copy_f32_128(slots[12].view_of()),
+        db: slots[13][0],
+    }
+}
+// ---- Zero-allocation SIMD kernels ------------------------------------------
+
+@inline
+priv fn relu8(v: simd<f32, 8>, mut y: [f32], at: u64) {
+    std.simd.f32x8.store_slice(std.simd.f32x8.max(v, std.simd.f32x8.splat(0.0f32)), mut y, at)
+}
+
+/// conv1: 128 rows x 4 time steps, 3-tap pad-1 stride-1 (skips zero-pad taps).
+/// `x` is `[129 in][4 time]`, `y` is `[4 time][128]`.
+@inline(never)
+priv fn silero_conv1(c1: [f32], b1: [f32; 128], x: [f32; 516], mut y: [f32; 512]) {
+    for p in 0u64..8u64 {
+        let b0 = std.simd.f32x8.load_slice(b1, p * 16u64)
+        let b1v = std.simd.f32x8.load_slice(b1, p * 16u64 + 8u64)
+        let a00 = b0
+        let a01 = b1v
+        let a10 = b0
+        let a11 = b1v
+        let a20 = b0
+        let a21 = b1v
+        let a30 = b0
+        let a31 = b1v
+        let panel_off = p * 6192u64 // 129 * 3 * 16
+        for j in 0u64..129u64 {
+            let v = std.simd.f32x4.load_slice(x, j * 4u64)
+            let x0 = std.simd.f32x8.splat(v.lane(0))
+            let x1 = std.simd.f32x8.splat(v.lane(1))
+            let x2 = std.simd.f32x8.splat(v.lane(2))
+            let x3 = std.simd.f32x8.splat(v.lane(3))
+            let row = panel_off + j * 48u64
+
+            let k0 = std.simd.f32x8.load_slice(c1, row)
+            let k1 = std.simd.f32x8.load_slice(c1, row + 8u64)
+            a10 = std.simd.f32x8.fma(k0, x0, a10)
+            a11 = std.simd.f32x8.fma(k1, x0, a11)
+            a20 = std.simd.f32x8.fma(k0, x1, a20)
+            a21 = std.simd.f32x8.fma(k1, x1, a21)
+            a30 = std.simd.f32x8.fma(k0, x2, a30)
+            a31 = std.simd.f32x8.fma(k1, x2, a31)
+
+            let m0 = std.simd.f32x8.load_slice(c1, row + 16u64)
+            let m1 = std.simd.f32x8.load_slice(c1, row + 24u64)
+            a00 = std.simd.f32x8.fma(m0, x0, a00)
+            a01 = std.simd.f32x8.fma(m1, x0, a01)
+            a10 = std.simd.f32x8.fma(m0, x1, a10)
+            a11 = std.simd.f32x8.fma(m1, x1, a11)
+            a20 = std.simd.f32x8.fma(m0, x2, a20)
+            a21 = std.simd.f32x8.fma(m1, x2, a21)
+            a30 = std.simd.f32x8.fma(m0, x3, a30)
+            a31 = std.simd.f32x8.fma(m1, x3, a31)
+
+            let n0 = std.simd.f32x8.load_slice(c1, row + 32u64)
+            let n1 = std.simd.f32x8.load_slice(c1, row + 40u64)
+            a00 = std.simd.f32x8.fma(n0, x1, a00)
+            a01 = std.simd.f32x8.fma(n1, x1, a01)
+            a10 = std.simd.f32x8.fma(n0, x2, a10)
+            a11 = std.simd.f32x8.fma(n1, x2, a11)
+            a20 = std.simd.f32x8.fma(n0, x3, a20)
+            a21 = std.simd.f32x8.fma(n1, x3, a21)
+        }
+        let o = p * 16u64
+        relu8(a00, mut y, o)
+        relu8(a01, mut y, o + 8u64)
+        relu8(a10, mut y, o + 128u64)
+        relu8(a11, mut y, o + 136u64)
+        relu8(a20, mut y, o + 256u64)
+        relu8(a21, mut y, o + 264u64)
+        relu8(a30, mut y, o + 384u64)
+        relu8(a31, mut y, o + 392u64)
+    }
+}
+
+/// conv2: 64 rows x 2 time steps, stride 2 (skips zero-pad tap on t0).
+/// `x` is `[4 time][128]`, `y` is `[2 time][64]`.
+@inline(never)
+priv fn silero_conv2(c2: [f32], b2: [f32; 64], x: [f32; 512], mut y: [f32; 128]) {
+    for p in 0u64..2u64 {
+        let a0 = std.simd.f32x8.load_slice(b2, p * 32u64)
+        let a1 = std.simd.f32x8.load_slice(b2, p * 32u64 + 8u64)
+        let a2 = std.simd.f32x8.load_slice(b2, p * 32u64 + 16u64)
+        let a3 = std.simd.f32x8.load_slice(b2, p * 32u64 + 24u64)
+        let c0 = a0
+        let c1v = a1
+        let c2v = a2
+        let c3v = a3
+        let panel_off = p * 12288u64 // 128 * 3 * 32
+        for j in 0u64..128u64 {
+            let x0 = std.simd.f32x8.splat(x[j])
+            let x1 = std.simd.f32x8.splat(x[128u64 + j])
+            let x2 = std.simd.f32x8.splat(x[256u64 + j])
+            let x3 = std.simd.f32x8.splat(x[384u64 + j])
+            let row = panel_off + j * 96u64
+
+            c0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(c2, row), x1, c0)
+            c1v = std.simd.f32x8.fma(std.simd.f32x8.load_slice(c2, row + 8u64), x1, c1v)
+            c2v = std.simd.f32x8.fma(std.simd.f32x8.load_slice(c2, row + 16u64), x1, c2v)
+            c3v = std.simd.f32x8.fma(std.simd.f32x8.load_slice(c2, row + 24u64), x1, c3v)
+
+            let m0 = std.simd.f32x8.load_slice(c2, row + 32u64)
+            let m1 = std.simd.f32x8.load_slice(c2, row + 40u64)
+            let m2 = std.simd.f32x8.load_slice(c2, row + 48u64)
+            let m3 = std.simd.f32x8.load_slice(c2, row + 56u64)
+            a0 = std.simd.f32x8.fma(m0, x0, a0)
+            a1 = std.simd.f32x8.fma(m1, x0, a1)
+            a2 = std.simd.f32x8.fma(m2, x0, a2)
+            a3 = std.simd.f32x8.fma(m3, x0, a3)
+            c0 = std.simd.f32x8.fma(m0, x2, c0)
+            c1v = std.simd.f32x8.fma(m1, x2, c1v)
+            c2v = std.simd.f32x8.fma(m2, x2, c2v)
+            c3v = std.simd.f32x8.fma(m3, x2, c3v)
+
+            let n0 = std.simd.f32x8.load_slice(c2, row + 64u64)
+            let n1 = std.simd.f32x8.load_slice(c2, row + 72u64)
+            let n2 = std.simd.f32x8.load_slice(c2, row + 80u64)
+            let n3 = std.simd.f32x8.load_slice(c2, row + 88u64)
+            a0 = std.simd.f32x8.fma(n0, x1, a0)
+            a1 = std.simd.f32x8.fma(n1, x1, a1)
+            a2 = std.simd.f32x8.fma(n2, x1, a2)
+            a3 = std.simd.f32x8.fma(n3, x1, a3)
+            c0 = std.simd.f32x8.fma(n0, x3, c0)
+            c1v = std.simd.f32x8.fma(n1, x3, c1v)
+            c2v = std.simd.f32x8.fma(n2, x3, c2v)
+            c3v = std.simd.f32x8.fma(n3, x3, c3v)
+        }
+        let o = p * 32u64
+        relu8(a0, mut y, o)
+        relu8(a1, mut y, o + 8u64)
+        relu8(a2, mut y, o + 16u64)
+        relu8(a3, mut y, o + 24u64)
+        relu8(c0, mut y, o + 64u64)
+        relu8(c1v, mut y, o + 72u64)
+        relu8(c2v, mut y, o + 80u64)
+        relu8(c3v, mut y, o + 88u64)
+    }
+}
+
+/// 64-row contiguous panel multiply-accumulate: `acc[0..64] += W[in][64] * u[in]`.
+@inline
+priv fn panel64_f32(w: [f32], w_off: u64, u: [f32], mut acc: [f32; 64]) {
+    let a0 = std.simd.f32x8.load_slice(acc, 0u64)
+    let a1 = std.simd.f32x8.load_slice(acc, 8u64)
+    let a2 = std.simd.f32x8.load_slice(acc, 16u64)
+    let a3 = std.simd.f32x8.load_slice(acc, 24u64)
+    let a4 = std.simd.f32x8.load_slice(acc, 32u64)
+    let a5 = std.simd.f32x8.load_slice(acc, 40u64)
+    let a6 = std.simd.f32x8.load_slice(acc, 48u64)
+    let a7 = std.simd.f32x8.load_slice(acc, 56u64)
+    for j in 0u64..u.len() {
+        let row = w_off + j * 64u64
+        let s = std.simd.f32x8.splat(u[j])
+        a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w, row), s, a0)
+        a1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w, row + 8u64), s, a1)
+        a2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w, row + 16u64), s, a2)
+        a3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w, row + 24u64), s, a3)
+        a4 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w, row + 32u64), s, a4)
+        a5 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w, row + 40u64), s, a5)
+        a6 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w, row + 48u64), s, a6)
+        a7 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w, row + 56u64), s, a7)
+    }
+    std.simd.f32x8.store_slice(a0, mut acc, 0u64)
+    std.simd.f32x8.store_slice(a1, mut acc, 8u64)
+    std.simd.f32x8.store_slice(a2, mut acc, 16u64)
+    std.simd.f32x8.store_slice(a3, mut acc, 24u64)
+    std.simd.f32x8.store_slice(a4, mut acc, 32u64)
+    std.simd.f32x8.store_slice(a5, mut acc, 40u64)
+    std.simd.f32x8.store_slice(a6, mut acc, 48u64)
+    std.simd.f32x8.store_slice(a7, mut acc, 56u64)
+}
+
+/// conv3: 64 rows, stride 2, one output step (tap 0 dead, only taps 1 & 2 live).
+@inline(never)
+priv fn silero_conv3(c3: [f32], b3: [f32; 64], x: [f32; 128], mut y3: [f32; 64]) {
+    for i in 0u64..8u64 {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b3, i * 8u64), mut y3, i * 8u64)
+    }
+    panel64_f32(c3, 0u64, x[0u64..64u64], mut y3)
+    panel64_f32(c3, 4096u64, x[64u64..128u64], mut y3)
+    for i in 0u64..8u64 {
+        relu8(std.simd.f32x8.load_slice(y3, i * 8u64), mut y3, i * 8u64)
+    }
+}
+
+/// conv4: 128 rows, one input step (taps 0 & 2 dead, only tap 1 live).
+@inline(never)
+priv fn silero_conv4(c4: [f32], b4: [f32; 128], y3: [f32; 64], mut e: [f32; 128]) {
+    for p in 0u64..2u64 {
+        let acc: [f32; 64] = [0.0f32; 64]
+        for i in 0u64..8u64 {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b4, p * 64u64 + i * 8u64), mut acc, i * 8u64)
+        }
+        panel64_f32(c4, p * 4096u64, y3, mut acc)
+        for i in 0u64..8u64 {
+            relu8(std.simd.f32x8.load_slice(acc, i * 8u64), mut e, p * 64u64 + i * 8u64)
+        }
+    }
+}
+/// Branchless 8-lane SIMD `exp(x)` (degree-7 minimax + IEEE-754 exponent scaling).
+@inline @overflow(wrap)
+priv fn silero_exp8(x0: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.min(std.simd.f32x8.max(x0, std.simd.f32x8.splat(-87.0f32)), std.simd.f32x8.splat(88.0f32))
+    let magic = std.simd.f32x8.splat(12582912.0f32)
+    let nm = std.simd.f32x8.fma(x, std.simd.f32x8.splat(1.442695f32), magic)
+    let n = nm - magic
+    let r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(-0.693359375f32), x)
+    r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(0.000212194440f32), r)
+    let p = std.simd.f32x8.splat(0.00019875691500f32)
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.0013981999507f32))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.0083334519073f32))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.041665795894f32))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.16666665459f32))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.50000001201f32))
+    let one = std.simd.f32x8.splat(1.0f32)
+    p = std.simd.f32x8.fma(p, r, one)
+    p = std.simd.f32x8.fma(p, r, one)
+    let raw: [u8; 32] = [0u8; 32]
+    std.simd.f32x8.store(nm, mut raw, 0u64)
+    // bits(nm) = 0x4B400000 + n, so (bits + 127 - 0x4B400000) << 23 is bits(2^n).
+    let e = (std.simd.i32x8.load(raw, 0u64) + std.simd.i32x8.splat(127i32 - 1262485504i32)) << std.simd.i32x8.splat(23i32)
+    std.simd.i32x8.store(e, mut raw, 0u64)
+    p * std.simd.f32x8.load(raw, 0u64)
+}
+
+@inline
+priv fn silero_sigm8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0f32)
+    one / (one + silero_exp8(-x))
+}
+
+/// Branchless 8-lane SIMD `tanh(x)`, clamped to `[-40, 40]` so extreme inputs stay finite.
+@inline
+priv fn silero_tanh8(x0: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0f32)
+    let x = std.simd.f32x8.min(std.simd.f32x8.max(x0, std.simd.f32x8.splat(-40.0f32)), std.simd.f32x8.splat(40.0f32))
+    let e = silero_exp8(x + x)
+    (e - one) / (e + one)
+}
+
+/// LSTM cell updating `h = state256[0..128]` and `c = state256[128..256]` in place.
+@inline(never)
+priv fn silero_lstm(
+    ls: [f32],
+    b_lstm: [f32; 512],
+    e: [f32; 128],
+    mut h: [f32; 128],
+    mut c: [f32; 128],
+) {
+    let g: [f32; 512] = [0.0f32; 512]
+    for p in 0u64..8u64 {
+        let acc: [f32; 64] = [0.0f32; 64]
+        for i in 0u64..8u64 {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b_lstm, p * 64u64 + i * 8u64), mut acc, i * 8u64)
+        }
+        panel64_f32(ls, p * 16384u64, e, mut acc)
+        panel64_f32(ls, p * 16384u64 + 8192u64, h, mut acc)
+        for i in 0u64..8u64 {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(acc, i * 8u64), mut g, p * 64u64 + i * 8u64)
+        }
+    }
+    for i in 0u64..16u64 {
+        let at = i * 8u64
+        let gi = silero_sigm8(std.simd.f32x8.load_slice(g, at))
+        let gf = silero_sigm8(std.simd.f32x8.load_slice(g, 128u64 + at))
+        let gc = silero_tanh8(std.simd.f32x8.load_slice(g, 256u64 + at))
+        let go = silero_sigm8(std.simd.f32x8.load_slice(g, 384u64 + at))
+        let cn = gf * std.simd.f32x8.load_slice(c, at) + gi * gc
+        std.simd.f32x8.store_slice(cn, mut c, at)
+        std.simd.f32x8.store_slice(go * silero_tanh8(cn), mut h, at)
+    }
+}
+
+/// Decoder head: `sigmoid(dw . relu(h) + db)`.
+priv fn silero_decoder(dw: [f32; 128], db: f32, h: [f32; 128]) -> f32 {
+    let s = std.simd.f32x8.splat(0.0f32)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    for i in 0u64..16u64 {
+        let r = std.simd.f32x8.max(std.simd.f32x8.load_slice(h, i * 8u64), zero)
+        s = std.simd.f32x8.fma(r, std.simd.f32x8.load_slice(dw, i * 8u64), s)
+    }
+    let z = s.reduce_add() + db
+    1.0f32 / (1.0f32 + std.f32.exp(-z))
+}
+
+/// Runs one 576-sample (64 context + 512 frame) Silero VAD v6.3/v5.1.2 step with zero heap allocations.
+priv fn silero_infer_window(
+    w: SileroWeights,
+    input576: [f32],
+    mut state256: [f32],
+) -> f32 fails { VadError } {
+    if input576.len() != SILERO_INPUT_LEN {
+        fail VadError.InvalidInput { message: "Silero input slice must have length 576" }
+    }
+    if state256.len() != SILERO_STATE_LEN {
+        fail VadError.InvalidInput { message: "Silero state slice must have length 256" }
+    }
+
+    let p: [f32; 640] = [0.0f32; 640]
+    for i in 0u64..72u64 {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(input576, i * 8u64), mut p, i * 8u64)
+    }
+    for i in 0u64..64u64 {
+        p[576u64 + i] = input576[574u64 - i]
+    }
+
+    let mag: [f32; 516] = [0.0f32; 516]
+    silero_stft(w.stft, p, mut mag)
+    let y1: [f32; 512] = [0.0f32; 512]
+    silero_conv1(w.c1.view_of(), w.b1, mag, mut y1)
+    let y2: [f32; 128] = [0.0f32; 128]
+    silero_conv2(w.c2.view_of(), w.b2, y1, mut y2)
+    let y3: [f32; 64] = [0.0f32; 64]
+    silero_conv3(w.c3.view_of(), w.b3, y2, mut y3)
+    let e: [f32; 128] = [0.0f32; 128]
+    silero_conv4(w.c4.view_of(), w.b4, y3, mut e)
+
+    let h: [f32; 128] = [0.0f32; 128]
+    let c: [f32; 128] = [0.0f32; 128]
+    for i in 0u64..16u64 {
+        let at = i * 8u64
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(state256, at), mut h, at)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(state256, 128u64 + at), mut c, at)
+    }
+    silero_lstm(w.ls.view_of(), w.b_lstm, e, mut h, mut c)
+    for i in 0u64..16u64 {
+        let at = i * 8u64
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(h, at), mut state256, at)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, at), mut state256, 128u64 + at)
+    }
+
+    silero_decoder(w.dw, w.db, h)
+}

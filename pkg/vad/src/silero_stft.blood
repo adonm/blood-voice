@@ -1,0 +1,141 @@
+/// 4-lane SIMD Stockham radix-4 STFT for Silero VAD v6.3 / v5.1.2 (16 kHz).
+///
+/// Replaces the 66,048-float `forward_basis_buffer` conv matrix in the ONNX graph with
+/// a 128-point complex Stockham FFT + real-DFT split pass over 4 Hann windows in parallel
+/// (`std.simd.f32x4`), producing `[129 freq][4 time]` directly in `conv1` layout with zero
+/// heap allocations and ~7.7e-8 parity against the stored ONNX basis.
+///
+/// Architecture adapted from `Heman10x-NGU/silero.blood` (MIT).
+namespace vad
+
+/// Precomputed f64-accurate Hann window and FFT twiddle tables (3 KB total).
+priv struct StftTables {
+    hann: [f32; 256]
+    tw: [f32; 256]
+    rt: [f32; 258]
+}
+
+priv fn build_stft_tables() -> StftTables {
+    let hann: [f32; 256] = [0.0f32; 256]
+    let tw: [f32; 256] = [0.0f32; 256]
+    let rt: [f32; 258] = [0.0f32; 258]
+    let tau = 2.0f64 * std.f64.PI
+
+    for n in 0u64..256u64 {
+        let ang = tau * n.to_f64() / 256.0f64
+        hann[n] = (0.5f64 - 0.5f64 * std.f64.cos(ang)).to_f32()
+    }
+    for k in 0u64..128u64 {
+        let ang = tau * k.to_f64() / 128.0f64
+        tw[2u64 * k] = std.f64.cos(ang).to_f32()
+        tw[2u64 * k + 1u64] = (-std.f64.sin(ang)).to_f32()
+    }
+    for k in 0u64..129u64 {
+        let ang = tau * k.to_f64() / 256.0f64
+        rt[2u64 * k] = std.f64.cos(ang).to_f32()
+        rt[2u64 * k + 1u64] = (-std.f64.sin(ang)).to_f32()
+    }
+    StftTables { hann, tw, rt }
+}
+
+/// One Stockham radix-4 pass over 128 complex points, 4 STFT windows in `f32x4` lanes.
+@inline
+priv fn stft_pass4(tw: [f32; 256], x: [f32; 1024], mut y: [f32; 1024], n: u64, s: u64) {
+    let m = n / 4u64
+    for p in 0u64..m {
+        let w1r = std.simd.f32x4.splat(tw[2u64 * p * s])
+        let w1i = std.simd.f32x4.splat(tw[2u64 * p * s + 1u64])
+        let w2r = std.simd.f32x4.splat(tw[4u64 * p * s])
+        let w2i = std.simd.f32x4.splat(tw[4u64 * p * s + 1u64])
+        let w3r = std.simd.f32x4.splat(tw[6u64 * p * s])
+        let w3i = std.simd.f32x4.splat(tw[6u64 * p * s + 1u64])
+        for q in 0u64..s {
+            let i0 = 8u64 * (q + s * p)
+            let i1 = 8u64 * (q + s * (p + m))
+            let i2 = 8u64 * (q + s * (p + 2u64 * m))
+            let i3 = 8u64 * (q + s * (p + 3u64 * m))
+            let ar = std.simd.f32x4.load_slice(x, i0)
+            let ai = std.simd.f32x4.load_slice(x, i0 + 4u64)
+            let br = std.simd.f32x4.load_slice(x, i1)
+            let bi = std.simd.f32x4.load_slice(x, i1 + 4u64)
+            let cr = std.simd.f32x4.load_slice(x, i2)
+            let ci = std.simd.f32x4.load_slice(x, i2 + 4u64)
+            let dr = std.simd.f32x4.load_slice(x, i3)
+            let di = std.simd.f32x4.load_slice(x, i3 + 4u64)
+
+            let acr = ar + cr
+            let aci = ai + ci
+            let sacr = ar - cr
+            let saci = ai - ci
+            let bdr = br + dr
+            let bdi = bi + di
+            let jr = bi - di
+            let ji = dr - br
+
+            let o = 8u64 * (q + s * 4u64 * p)
+            let t = 8u64 * s
+            std.simd.f32x4.store_slice(acr + bdr, mut y, o)
+            std.simd.f32x4.store_slice(aci + bdi, mut y, o + 4u64)
+
+            let ur = sacr + jr
+            let ui = saci + ji
+            std.simd.f32x4.store_slice(ur * w1r - ui * w1i, mut y, o + t)
+            std.simd.f32x4.store_slice(ur * w1i + ui * w1r, mut y, o + t + 4u64)
+
+            let vr = acr - bdr
+            let vi = aci - bdi
+            std.simd.f32x4.store_slice(vr * w2r - vi * w2i, mut y, o + 2u64 * t)
+            std.simd.f32x4.store_slice(vr * w2i + vi * w2r, mut y, o + 2u64 * t + 4u64)
+
+            let zr = sacr - jr
+            let zi = saci - ji
+            std.simd.f32x4.store_slice(zr * w3r - zi * w3i, mut y, o + 3u64 * t)
+            std.simd.f32x4.store_slice(zr * w3i + zi * w3r, mut y, o + 3u64 * t + 4u64)
+        }
+    }
+}
+
+/// Computes `mag[k * 4 + t] = |DFT256(hann * p[128*t .. 128*t + 256])[k]|` for `k in 0..129`, `t in 0..4`.
+@inline(never)
+priv fn silero_stft(tables: StftTables, p: [f32; 640], mut mag: [f32; 516]) {
+    let a: [f32; 1024] = [0.0f32; 1024]
+    let b: [f32; 1024] = [0.0f32; 1024]
+    for n in 0u64..256u64 {
+        let g = std.simd.f32x4.from_array([p[n], p[128u64 + n], p[256u64 + n], p[384u64 + n]])
+        std.simd.f32x4.store_slice(g * std.simd.f32x4.splat(tables.hann[n]), mut a, 4u64 * n)
+    }
+
+    stft_pass4(tables.tw, a, mut b, 128u64, 1u64)
+    stft_pass4(tables.tw, b, mut a, 32u64, 4u64)
+    stft_pass4(tables.tw, a, mut b, 8u64, 16u64)
+
+    // Final radix-2 pass (s = 64): twiddles are all 1.
+    for q in 0u64..64u64 {
+        for k in 0u64..2u64 {
+            let x0 = std.simd.f32x4.load_slice(b, 8u64 * q + 4u64 * k)
+            let x1 = std.simd.f32x4.load_slice(b, 8u64 * (q + 64u64) + 4u64 * k)
+            std.simd.f32x4.store_slice(x0 + x1, mut a, 8u64 * q + 4u64 * k)
+            std.simd.f32x4.store_slice(x0 - x1, mut a, 8u64 * (q + 64u64) + 4u64 * k)
+        }
+    }
+
+    // Real-DFT split pass: X[k] = E[k] + w^k * O[k], w = exp(-2*pi*i/256).
+    let half = std.simd.f32x4.splat(0.5f32)
+    for k in 0u64..129u64 {
+        let i = 8u64 * (k & 127u64)
+        let j = 8u64 * ((128u64 - k) & 127u64)
+        let zr = std.simd.f32x4.load_slice(a, i)
+        let zi = std.simd.f32x4.load_slice(a, i + 4u64)
+        let yr = std.simd.f32x4.load_slice(a, j)
+        let yi = std.simd.f32x4.load_slice(a, j + 4u64)
+        let er = (zr + yr) * half
+        let ei = (zi - yi) * half
+        let or_v = (zi + yi) * half
+        let oi_v = (yr - zr) * half
+        let wr = std.simd.f32x4.splat(tables.rt[2u64 * k])
+        let wi = std.simd.f32x4.splat(tables.rt[2u64 * k + 1u64])
+        let xr = er + or_v * wr - oi_v * wi
+        let xi = ei + or_v * wi + oi_v * wr
+        std.simd.f32x4.store_slice((xr * xr + xi * xi).sqrt(), mut mag, 4u64 * k)
+    }
+}

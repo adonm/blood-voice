@@ -1,4 +1,4 @@
-/// Pure-Blood Silero VAD v6.3 and Smart Turn v3.2 engines backed by `blood-onnx`.
+/// Pure-Blood Silero VAD v6.3 (direct SIMD kernels) and Smart Turn v3.2 (`blood-onnx`) engines.
 /// Zero C, zero FFI, zero ORT.
 namespace vad
 
@@ -16,9 +16,8 @@ priv fn map_onnx_error(move err: onnx.Error) -> VadError {
     }
 }
 
-/// Loads and compiles an ONNX model file from disk into a pure-Blood `onnx.CompiledGraph`.
-pub fn load_compiled_onnx(model_path: str) -> onnx.CompiledGraph needs { std.sys.Fs } fails { VadError } {
-    let raw = try {
+priv fn read_model_bytes(model_path: str) -> Vec<u8> needs { std.sys.Fs } fails { VadError } {
+    try {
         std.sys.Fs.read(model_path)?
     } catch {
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
@@ -31,45 +30,16 @@ pub fn load_compiled_onnx(model_path: str) -> onnx.CompiledGraph needs { std.sys
             fail VadError.IoFailed { path: model_path.clone(), message: kind.message() }
         }
     }
+}
+
+/// Loads and compiles an ONNX model file from disk into a pure-Blood `onnx.CompiledGraph`.
+pub fn load_compiled_onnx(model_path: str) -> onnx.CompiledGraph needs { std.sys.Fs } fails { VadError } {
+    let raw = read_model_bytes(model_path)?
     try {
         onnx.compile_model_bytes(raw.view_of(), true)?
     } catch {
         e => fail map_onnx_error(e)
     }
-}
-
-/// Runs one 576-sample Silero VAD v6.3 16 kHz inference step in pure Blood, updating `state256`.
-priv fn run_silero_step(
-    graph: onnx.CompiledGraph,
-    input576: [f32],
-    mut state256: [f32],
-) -> f32 fails { VadError } {
-    if input576.len() != SILERO_INPUT_LEN {
-        fail VadError.InvalidInput { message: "Silero input slice must have length 576" }
-    }
-    if state256.len() != SILERO_STATE_LEN {
-        fail VadError.InvalidInput { message: "Silero state slice must have length 256" }
-    }
-    let in_vec: Vec<f32> = Vec.with_capacity(SILERO_INPUT_LEN)
-    for i in 0u64..SILERO_INPUT_LEN { in_vec.push(input576[i]) }
-    let st_vec: Vec<f32> = Vec.with_capacity(SILERO_STATE_LEN)
-    for i in 0u64..SILERO_STATE_LEN { st_vec.push(state256[i]) }
-
-    let outs = try {
-        graph.run_fast([
-            ("input", onnx.Tensor.from_f32([1u64, SILERO_INPUT_LEN], move in_vec)),
-            ("state", onnx.Tensor.from_f32([2u64, 1u64, 128u64], move st_vec)),
-        ])?
-    } catch {
-        e => fail map_onnx_error(e)
-    }
-    if outs.len() < 2u64 || outs[0].f32s.is_empty() || outs[1].f32s.len() != SILERO_STATE_LEN {
-        fail VadError.InferenceFailed { message: "unexpected Silero output shape" }
-    }
-    for i in 0u64..SILERO_STATE_LEN {
-        state256[i] = outs[1].f32s[i]
-    }
-    outs[0].f32s[0]
 }
 
 /// Runs Smart Turn v3.2 semantic end-of-turn prediction on a `[1, 80, 800]` mel tensor in pure Blood.
@@ -97,33 +67,44 @@ priv fn run_smart_turn_predict(
 
 // ---- Silero VAD v6.3 Engine ------------------------------------------------
 
-/// Pure-Blood Silero VAD v6.3 ONNX engine (16 kHz branch compiled once at `open()`).
+/// Pure-Blood Silero VAD v6.3 / v5.1.2 (16 kHz) SIMD engine.
+///
+/// Extracts and packs the 223,105 live FP32 weights from `silero_vad.onnx` once at open time
+/// (dropping the 66,048-float STFT basis and 20,480 dead zero-pad conv taps), and runs every
+/// 32 ms frame with zero heap allocations.
 /// Immutable after open (thread-safe across concurrent voice turns).
 /// Structurally linear: must be released with `SileroEngine.close(move engine)`.
 pub struct SileroEngine {
     priv guard: EngineGuard
-    priv graph: onnx.CompiledGraph
+    priv weights: SileroWeights
 }
 
-/// Verifies the pinned Silero v6.3 SHA-256 and compiles the ONNX model in pure Blood.
+/// Decodes and packs Silero VAD 16 kHz weights directly from in-memory ONNX bytes (zero capabilities).
+pub fn SileroEngine.from_onnx_bytes(raw: [u8]) -> SileroEngine fails { VadError } {
+    let weights = decode_silero_weights(raw)?
+    SileroEngine { guard: EngineGuard.open(), weights: move weights }
+}
+
+/// Verifies the pinned Silero v6.3 SHA-256 and packs the 16 kHz SIMD weights in pure Blood.
 pub fn SileroEngine.open(model_path: str) -> SileroEngine needs { std.sys.Fs } fails { VadError } {
     verify_file_sha256(model_path, SILERO_SHA256)?
     SileroEngine.open_unverified(model_path)?
 }
 
-/// Compiles a Silero ONNX model without checking the pinned SHA-256 hash.
+/// Decodes and packs a Silero ONNX model without checking the pinned SHA-256 hash.
 pub fn SileroEngine.open_unverified(model_path: str) -> SileroEngine needs { std.sys.Fs } fails { VadError } {
-    let graph = load_compiled_onnx(model_path)?
-    SileroEngine { guard: EngineGuard.open(), graph: move graph }
+    let raw = read_model_bytes(model_path)?
+    SileroEngine.from_onnx_bytes(raw.view_of())?
 }
 
-/// Runs a single 576-sample (64 context + 512 window) inference step, updating `state256` in place.
+/// Runs a single 576-sample (64 context + 512 window) inference step with zero heap allocations,
+/// updating `state256` (`[h(128) | c(128)]`) in place.
 pub fn SileroEngine.infer_window(
     engine: SileroEngine,
     input576: [f32],
     mut state256: [f32],
 ) -> f32 fails { VadError } {
-    let prob: f32 = run_silero_step(engine.graph, input576, mut state256)?
+    let prob: f32 = silero_infer_window(engine.weights, input576, mut state256)?
     if prob < 0.0f32 || !prob.is_finite() {
         fail VadError.InferenceFailed { message: "silero_vad_v6.3 inference failed" }
     }
@@ -131,7 +112,7 @@ pub fn SileroEngine.infer_window(
 }
 
 /// Feeds little-endian 16-bit PCM bytes into `vad`, stepping the Silero engine
-/// on every full 512-sample window.
+/// on every full 512-sample window with zero heap allocations.
 pub fn SileroEngine.detect_pcm16(
     engine: SileroEngine,
     mut vad: SileroVadState,
@@ -140,6 +121,43 @@ pub fn SileroEngine.detect_pcm16(
     vad.detect_pcm16_with(pcm16) { input576, mut state256 =>
         engine.infer_window(input576, mut state256)?
     }?
+}
+
+/// Scores an entire 16 kHz mono PCM16 buffer (zero-padding any final partial 512-sample frame),
+/// returning one speech probability per 512 samples ready for `speech_segments`.
+pub fn SileroEngine.probs_pcm16(
+    engine: SileroEngine,
+    pcm16: [u8],
+) -> Vec<f32> fails { VadError } {
+    let total_samples = pcm16.len() / 2u64
+    if total_samples == 0u64 {
+        return []
+    }
+    let n_frames = (total_samples + SILERO_WINDOW - 1u64) / SILERO_WINDOW
+    let probs: Vec<f32> = Vec.with_capacity(n_frames)
+    let input576: [f32; 576] = [0.0f32; 576]
+    let state256: [f32; 256] = [0.0f32; 256]
+    let frame_bytes = SILERO_WINDOW * 2u64
+
+    for f in 0u64..n_frames {
+        let off = f * frame_bytes
+        if off + frame_bytes <= pcm16.len() {
+            pcm16_block_to_f32(pcm16, off, mut input576, SILERO_CONTEXT)
+        } else {
+            for j in 0u64..SILERO_WINDOW {
+                let byte_off = off + j * 2u64
+                input576[SILERO_CONTEXT + j] = if byte_off + 1u64 < pcm16.len() {
+                    mel.read_i16_le(pcm16, byte_off).to_f32() * 0.000030517578125f32
+                } else {
+                    0.0f32
+                }
+            }
+        }
+        let p = engine.infer_window(input576, mut state256)?
+        probs.push(p)
+        shift_context_64(mut input576)
+    }
+    probs
 }
 
 /// Consumes and releases the pure-Blood Silero engine handle.

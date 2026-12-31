@@ -298,3 +298,220 @@ test "SileroEngine and SmartTurnEngine error handling and optional model parity"
         }
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_vad_new_and_detect(engine: SileroEngine, pcm: [u8]) -> bool fails { VadError } {
+    let vad = SileroVadState.new()
+    engine.detect_pcm16(mut vad, pcm)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_infer_window(engine: SileroEngine, input576: [f32], mut state256: [f32]) -> f32 fails { VadError } {
+    engine.infer_window(input576, mut state256)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_vad_events_push(mut events: VadEvents, p: f32) -> Option<VadEvent> {
+    events.push(p)
+}
+
+priv fn make_speech_prob_run() -> Vec<f32> {
+    // 10 silence frames, 20 speech frames (640 ms starting at sample 5120), 10 silence frames.
+    let p: Vec<f32> = Vec.with_capacity(40u64)
+    for i in 0u64..40u64 {
+        p.push(if i >= 10u64 && i < 30u64 { 0.9f32 } else { 0.05f32 })
+    }
+    p
+}
+
+test "silero_tanh8 stays finite and saturates on extreme inputs" {
+    let t = silero_tanh8(std.simd.f32x8.from_array([
+        -1.0e30f32, -100.0f32, -40.0f32, -1.0f32, 0.0f32, 1.0f32, 40.0f32, 3.0e38f32,
+    ]))
+    assert t.lane(0) == -1.0f32 && t.lane(7) == 1.0f32
+    assert t.lane(4) == 0.0f32
+    assert std.f32.abs(t.lane(3) + 0.7615942f32) < 0.000002f32
+    assert std.f32.abs(t.lane(5) - 0.7615942f32) < 0.000002f32
+}
+
+test "silero_stft matches direct DFT256 on multi-tone signal" {
+    let tables = build_stft_tables()
+    let p: [f32; 640] = [0.0f32; 640]
+    for i in 0u64..640u64 {
+        let t = i.to_f64() / 16000.0f64
+        p[i] = (0.6f64 * std.f64.sin(2.0f64 * std.f64.PI * 500.0f64 * t)
+            + 0.3f64 * std.f64.cos(2.0f64 * std.f64.PI * 2000.0f64 * t)).to_f32()
+    }
+    let mag: [f32; 516] = [0.0f32; 516]
+    silero_stft(tables, p, mut mag)
+    // Hann-windowed 256-pt DFT magnitude of A*sin/cos on an exact bin is A * 0.5 * 256 / 2 = 64*A:
+    // Bin 8 = 500 Hz (64 * 0.6 = 38.4), bin 32 = 2000 Hz (64 * 0.3 = 19.2), bin 16 = 1000 Hz (0.0).
+    for w in 0u64..4u64 {
+        assert std.f32.abs(mag[8u64 * 4u64 + w] - 38.4f32) < 1.0e-4f32
+        assert std.f32.abs(mag[32u64 * 4u64 + w] - 19.2f32) < 1.0e-4f32
+        assert mag[16u64 * 4u64 + w] < 1.0e-4f32
+    }
+}
+
+test "speech_segments pads speech runs, filters short bursts, and splits on max_speech_s" {
+    let p = make_speech_prob_run()
+    let segs = speech_segments(p.view_of(), 40u64 * 512u64, SegmentOptions {})
+    assert segs.len() == 1u64
+    assert segs[0].start == 5120u64 - 480u64 && segs[0].end == 15360u64 + 480u64
+
+    let dropped = speech_segments(p.view_of(), 40u64 * 512u64, SegmentOptions { min_speech_ms: 700u64 })
+    assert dropped.is_empty()
+
+    // Two adjacent speech bursts with a short gap split the gap evenly instead of overlapping.
+    let two: Vec<f32> = []
+    for i in 0u64..50u64 {
+        let voiced = (i >= 5u64 && i < 18u64) || (i >= 24u64 && i < 38u64)
+        two.push(if voiced { 0.9f32 } else { 0.05f32 })
+    }
+    let s2 = speech_segments(two.view_of(), 50u64 * 512u64, SegmentOptions { speech_pad_ms: 200u64 })
+    assert s2.len() == 2u64
+    assert s2[0].end <= s2[1].start
+
+    // Long continuous speech with an interior dip splits cleanly under max_speech_s.
+    let long_p: Vec<f32> = []
+    for i in 0u64..80u64 {
+        let dip = i >= 35u64 && i < 40u64
+        long_p.push(if dip { 0.05f32 } else { 0.9f32 })
+    }
+    let split_max = speech_segments(long_p.view_of(), 80u64 * 512u64, SegmentOptions {
+        max_speech_s: 1.5f64,
+        min_silence_ms: 300u64,
+        min_silence_at_max_speech_ms: 98u64,
+        use_max_poss_sil_at_max_speech: true,
+    })
+    assert split_max.len() >= 2u64
+
+    let split_legacy = speech_segments(long_p.view_of(), 80u64 * 512u64, SegmentOptions {
+        max_speech_s: 1.5f64,
+        min_silence_ms: 300u64,
+        min_silence_at_max_speech_ms: 98u64,
+        use_max_poss_sil_at_max_speech: false,
+    })
+    assert split_legacy.len() >= 2u64
+
+    let split_hard = speech_segments(Vec.filled(80u64, 0.9f32).view_of(), 80u64 * 512u64, SegmentOptions {
+        max_speech_s: 1.0f64,
+    })
+    assert split_hard.len() >= 2u64
+}
+
+test "VadEvents emits zero-alloc streaming Start/End events and resets cleanly" {
+    let p = make_speech_prob_run()
+    let ev = VadEvents.new(SegmentOptions {})
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    for x in p {
+        match zero_alloc_vad_events_push(mut ev, x) {
+            .Some(.Start(s)) => starts.push(s)
+            .Some(.End(s)) => ends.push(s)
+            .None => {}
+        }
+    }
+    assert starts.len() == 1u64 && starts[0] == 11u64 * 512u64 - 480u64 - 512u64
+    assert ends.len() == 1u64 && ends[0] == 31u64 * 512u64 + 480u64 - 512u64
+
+    ev.reset()
+    let ev2 = VadEvents.new(SegmentOptions { neg_threshold: .Some(0.25f64) })
+    assert ev2.push(0.8f32) is .Some(.Start(_))
+    assert ev.push(0.8f32) is .Some(.Start(_))
+}
+
+test "SileroEngine.from_onnx_bytes rejects invalid protobuf bytes" {
+    let bad = [0xFFu8, 0xFEu8, 0x01u8]
+    let rejected = match (try SileroEngine.from_onnx_bytes(bad)) {
+        .Ok(eng) => {
+            SileroEngine.close(move eng)
+            false
+        }
+        .Err(VadError.SessionFailed { .. }) => true
+        .Err(_) => false
+    }
+    assert rejected
+}
+
+@tag("slow")
+test "SileroEngine SIMD kernels match full blood-onnx graph within 1e-5 with zero heap allocations" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let empty_rejected: bool = match (try SileroEngine.from_onnx_bytes([])) {
+            .Ok(eng) => {
+                SileroEngine.close(move eng)
+                false
+            }
+            .Err(VadError.SessionFailed { .. }) => true
+            .Err(_) => false
+        }
+        assert empty_rejected
+        if std.sys.Env.var("BLOOD_VOICE_MODELS_DIR") is .Some(models_dir) {
+            let silero_path = std.path.join(models_dir, SILERO_MODEL)
+            if std.sys.Fs.exists(silero_path) ?? false {
+                let raw = std.sys.Fs.read(silero_path)?
+                let simd_eng = SileroEngine.from_onnx_bytes(raw.view_of())?
+                defer SileroEngine.close(move simd_eng)
+
+                let onnx_graph = onnx.compile_model_bytes(raw.view_of(), true)?
+
+                // Synthetic multi-regime 2-second test signal: silence, chirp, modulated speech-like formants, quiet -46 dB tail.
+                let total_frames: u64 = 64u64
+                let total_samples = total_frames * SILERO_WINDOW
+                let pcm = std.bytes.Bytes.with_capacity(total_samples * 2u64)
+                for i in 0u64..total_samples {
+                    let t = i.to_f64() / 16000.0f64
+                    let v: f64 = if i < 8u64 * SILERO_WINDOW {
+                        0.0f64
+                    } else if i < 32u64 * SILERO_WINDOW {
+                        let env = 0.5f64 + 0.5f64 * std.f64.sin(2.0f64 * std.f64.PI * 4.0f64 * t)
+                        env * (0.35f64 * std.f64.sin(2.0f64 * std.f64.PI * 180.0f64 * t)
+                            + 0.25f64 * std.f64.sin(2.0f64 * std.f64.PI * 720.0f64 * t)
+                            + 0.15f64 * std.f64.sin(2.0f64 * std.f64.PI * 2400.0f64 * t))
+                    } else if i < 48u64 * SILERO_WINDOW {
+                        0.2f64 * std.f64.sin(2.0f64 * std.f64.PI * (300.0f64 + 400.0f64 * t) * t)
+                    } else {
+                        0.004f64 * std.f64.sin(2.0f64 * std.f64.PI * 440.0f64 * t)
+                    }
+                    let s = (v * 32767.0f64).to_i64().to_i16()
+                    pcm.push_u16_le(s.to_u16())
+                }
+                let pcm_vec = std.bytes.Bytes.into_vec(move pcm)
+
+                // Verify zero-alloc SileroVadState.new + SileroEngine.detect_pcm16 on full buffer.
+                let _ = zero_alloc_vad_new_and_detect(simd_eng, pcm_vec.view_of())?
+
+                // Verify probs_pcm16 + frame-by-frame parity against blood-onnx CompiledGraph.
+                let probs = simd_eng.probs_pcm16(pcm_vec.view_of())?
+                assert probs.len() == total_frames
+
+                let simd_state: [f32; 256] = [0.0f32; 256]
+                let onnx_state: [f32; 256] = [0.0f32; 256]
+                let inp: [f32; 576] = [0.0f32; 576]
+                let max_diff: f32 = 0.0f32
+
+                for f in 0u64..total_frames {
+                    pcm16_block_to_f32(pcm_vec.view_of(), f * SILERO_WINDOW * 2u64, mut inp, SILERO_CONTEXT)
+                    let p_simd = zero_alloc_infer_window(simd_eng, inp, mut simd_state)?
+                    assert p_simd == probs[f]
+
+                    let in_vec: Vec<f32> = Vec.with_capacity(SILERO_INPUT_LEN)
+                    for j in 0u64..SILERO_INPUT_LEN { in_vec.push(inp[j]) }
+                    let st_vec: Vec<f32> = Vec.with_capacity(SILERO_STATE_LEN)
+                    for j in 0u64..SILERO_STATE_LEN { st_vec.push(onnx_state[j]) }
+                    let outs = onnx_graph.run_fast([
+                        ("input", onnx.Tensor.from_f32([1u64, SILERO_INPUT_LEN], move in_vec)),
+                        ("state", onnx.Tensor.from_f32([2u64, 1u64, 128u64], move st_vec)),
+                    ])?
+                    let p_onnx = outs[0].f32s[0]
+                    for j in 0u64..SILERO_STATE_LEN { onnx_state[j] = outs[1].f32s[j] }
+
+                    let diff = std.f32.abs(p_simd - p_onnx)
+                    if diff > max_diff { max_diff = diff }
+                    shift_context_64(mut inp)
+                }
+                assert max_diff < 1.0e-5f32
+            }
+        }
+    }
+}

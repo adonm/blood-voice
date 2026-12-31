@@ -1,0 +1,49 @@
+/// Benchmarks for pure-Blood SIMD Silero VAD v6.3 inference and Stockham radix-4 STFT.
+namespace vad
+
+priv fn synthetic_silero_weights() -> SileroWeights {
+    SileroWeights {
+        stft: build_stft_tables(),
+        c1: Vec.filled(128u64 * 129u64 * 3u64, 0.001f32),
+        c2: Vec.filled(64u64 * 128u64 * 3u64, 0.001f32),
+        c3: Vec.filled(64u64 * 64u64 * 2u64, 0.001f32),
+        c4: Vec.filled(128u64 * 64u64 * 1u64, 0.001f32),
+        ls: Vec.filled(512u64 * 128u64 * 2u64, 0.001f32),
+        b1: [0.0f32; 128],
+        b2: [0.0f32; 64],
+        b3: [0.0f32; 64],
+        b4: [0.0f32; 128],
+        b_lstm: [0.0f32; 512],
+        dw: [0.01f32; 128],
+        db: 0.0f32,
+    }
+}
+
+/// Benchmarks one 32 ms (512-sample) 4-lane SIMD Stockham radix-4 STFT frame.
+pub fn bench_silero_stft_32ms(mut b: std.perf.Bencher) -> u64 {
+    let tables = build_stft_tables()
+    let p: [f32; 640] = [0.1f32; 640]
+    let mag: [f32; 516] = [0.0f32; 516]
+    let acc: u64 = 0u64
+    while b.step() {
+        silero_stft(tables, p, mut mag)
+        acc = acc.wrapping_add(mag[4].to_bits().to_u64())
+    }
+    acc
+}
+
+/// Benchmarks one full 32 ms (512-sample) Silero VAD v6.3 SIMD inference step (zero heap allocs).
+pub fn bench_silero_vad_step_32ms(mut b: std.perf.Bencher) -> u64 {
+    let w = synthetic_silero_weights()
+    let input576: [f32; 576] = [0.05f32; 576]
+    let state256: [f32; 256] = [0.0f32; 256]
+    let acc: u64 = 0u64
+    while b.step() {
+        let p = match (try silero_infer_window(w, input576, mut state256)) {
+            .Ok(v) => v,
+            .Err(VadError.InvalidInput { .. } | VadError.InferenceFailed { .. } | VadError.SessionFailed { .. } | VadError.MissingModel { .. } | VadError.HashMismatch { .. } | VadError.IoFailed { .. }) => 0.0f32,
+        }
+        acc = acc.wrapping_add(p.to_bits().to_u64())
+    }
+    acc
+}

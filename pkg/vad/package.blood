@@ -1,7 +1,7 @@
-/// Pure-Blood Silero VAD v6.3 and Smart Turn v3.2 semantic end-of-turn engines backed by `blood-onnx`.
+/// Pure-Blood Silero VAD v6.3/v5.1.2 (direct SIMD kernels + 4-lane Stockham FFT) and Smart Turn v3.2 (`blood-onnx`).
 Package {
     name: "vad"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: [.Fs, .Scheduler]
     test_caps: [.Env, .Fs, .Scheduler]
     deps: [
